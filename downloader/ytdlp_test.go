@@ -2,11 +2,13 @@ package downloader
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ytdlpAssetName takes goos and arch as parameters rather than reading runtime
@@ -231,5 +233,153 @@ func TestFindYtDlpReportsMissing(t *testing.T) {
 	// trigger that offer.
 	if !errors.Is(err, ErrYtDlpMissing) {
 		t.Errorf("FindYtDlp() error = %v, want ErrYtDlpMissing", err)
+	}
+}
+
+// TestYtdlpTooOld pins the same rule yt-dlp uses for its own "older than 90
+// days" warning: the release date in the version, against today.
+func TestYtdlpTooOld(t *testing.T) {
+	today := time.Date(2026, 12, 12, 17, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		version string
+		want    bool
+	}{
+		{name: "a week old", version: "2026.12.06", want: false},
+		{name: "the one that broke", version: "2026.08.19", want: true},
+
+		// yt-dlp warns when the release is *more* than 90 days back.
+		{name: "exactly 90 days", version: "2026.09.13", want: false},
+		{name: "91 days", version: "2026.09.12", want: true},
+
+		{name: "old nightly", version: "2026.08.19.232515", want: true},
+		{name: "new nightly", version: "2026.12.06.232515", want: false},
+		{name: "trailing newline", version: "2026.08.19\n", want: true},
+
+		// A version we can't read never blocks a run.
+		{name: "empty", version: "", want: false},
+		{name: "not a version", version: "abc", want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := YtdlpTooOld(test.version, today); got != test.want {
+				t.Errorf("YtdlpTooOld(%q) = %v, want %v", test.version, got, test.want)
+			}
+		})
+	}
+}
+
+// scriptYtdlp writes a shell script standing in for yt-dlp at path.
+func scriptYtdlp(t *testing.T, path, body string) {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("relies on a shell script standing in for yt-dlp")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("setting up: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0755); err != nil {
+		t.Fatalf("setting up: %v", err)
+	}
+}
+
+func TestYtdlpVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "yt-dlp")
+	scriptYtdlp(t, path, "echo 2026.12.06\n")
+
+	got, err := YtdlpVersion(path)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "2026.12.06" {
+		t.Errorf("YtdlpVersion() = %q, want %q", got, "2026.12.06")
+	}
+}
+
+func TestYtdlpVersionFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "yt-dlp")
+	scriptYtdlp(t, path, "exit 1\n")
+
+	if got, err := YtdlpVersion(path); err == nil {
+		t.Errorf("YtdlpVersion() = %q, want an error", got)
+	}
+}
+
+func TestIsCachedYtDlp(t *testing.T) {
+	fakeCacheHome(t)
+
+	cachePath, err := ytdlpCachePath()
+	if err != nil {
+		t.Fatalf("resolving the cache path: %v", err)
+	}
+
+	if !IsCachedYtDlp(cachePath) {
+		t.Errorf("IsCachedYtDlp(%q) = false, want true for our cached copy", cachePath)
+	}
+
+	onPath := filepath.Join(t.TempDir(), "yt-dlp")
+	if IsCachedYtDlp(onPath) {
+		t.Errorf("IsCachedYtDlp(%q) = true, want false for an install on PATH", onPath)
+	}
+}
+
+func TestUpdateYtDlp(t *testing.T) {
+	tests := []struct {
+		name        string
+		output      string
+		exit        int
+		wantUpdated bool
+		wantErr     string
+	}{
+		{
+			name:        "updated",
+			output:      "Current version: stable@2026.08.19 from yt-dlp/yt-dlp\nUpdated yt-dlp to stable@2026.12.06 from yt-dlp/yt-dlp",
+			wantUpdated: true,
+		},
+		{
+			name:   "already current",
+			output: "Latest version: stable@2026.12.06 from yt-dlp/yt-dlp\nyt-dlp is up to date (stable@2026.12.06 from yt-dlp/yt-dlp)",
+		},
+		{
+			name:    "failed",
+			output:  "ERROR: Unable to obtain version info (<urlopen error [Errno -3] Temporary failure in name resolution>)",
+			exit:    1,
+			wantErr: "Unable to obtain version info",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "yt-dlp")
+			calls := filepath.Join(dir, "calls")
+			scriptYtdlp(t, path, fmt.Sprintf("echo \"$@\" >> %q\nprintf '%%s\\n' %q\nexit %d\n",
+				calls, test.output, test.exit))
+
+			updated, err := UpdateYtDlp(path)
+
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Errorf("UpdateYtDlp() error = %v, want one containing %q", err, test.wantErr)
+				}
+			} else if err != nil {
+				t.Errorf("UpdateYtDlp() unexpected error: %v", err)
+			}
+
+			if updated != test.wantUpdated {
+				t.Errorf("UpdateYtDlp() updated = %v, want %v", updated, test.wantUpdated)
+			}
+
+			recorded, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatalf("yt-dlp was never called: %v", err)
+			}
+			if got := strings.TrimSpace(string(recorded)); got != "-U" {
+				t.Errorf("yt-dlp called with %q, want -U", got)
+			}
+		})
 	}
 }

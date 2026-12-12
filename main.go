@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Nat-Umeni/trackorganiser/config"
 	"github.com/Nat-Umeni/trackorganiser/downloader"
@@ -225,6 +226,10 @@ func main() {
 	// Alert for non cannot find ytdlp errs
 	if err != nil {
 		log.Fatal("failed to find ytdlp for an unknown reason: ", err)
+	}
+
+	if !ensureYtdlpCurrent(ytdlpPath, downloader.IsCachedYtDlp(ytdlpPath), time.Now()) {
+		os.Exit(1)
 	}
 
 	ensureFfmpeg()
@@ -778,6 +783,45 @@ func ensureFfmpeg() {
 
 	// Empty when ffmpeg was already on PATH, and AddToPath ignores that.
 	downloader.AddToPath(dir)
+}
+
+// ensureYtdlpCurrent keeps yt-dlp new enough to download from YouTube, which
+// changes often enough to break a copy a few months old - every YouTube
+// download failed on 2026-12-12 with a 2026.08.19 copy. Our cached copy is
+// updated on every run; one the user installed is never touched, and the run
+// stops instead when it's too old. Returns false when the run must stop.
+func ensureYtdlpCurrent(ytdlpPath string, cached bool, today time.Time) bool {
+	if cached {
+		fmt.Println("Updating yt-dlp...")
+		updated, err := downloader.UpdateYtDlp(ytdlpPath)
+		if err != nil {
+			fmt.Printf("Couldn't update yt-dlp: %v\n", err)
+		} else if updated {
+			fmt.Println("Updated yt-dlp.")
+		}
+	}
+
+	version, err := downloader.YtdlpVersion(ytdlpPath)
+	if err != nil {
+		fmt.Printf("Couldn't read yt-dlp's version, carrying on: %v\n", err)
+		return true
+	}
+
+	if !downloader.YtdlpTooOld(version, today) {
+		fmt.Printf("Using yt-dlp %s.\n", version)
+		return true
+	}
+
+	if cached {
+		fmt.Printf("yt-dlp %s is older than 90 days and couldn't be updated, so YouTube downloads will fail.\n"+
+			"Check your connection and run again, or delete %s to download a fresh copy.\n", version, ytdlpPath)
+	} else {
+		fmt.Printf("Your yt-dlp at %s is %s, older than 90 days. YouTube downloads fail on old versions.\n"+
+			"Update it the way you installed it (yt-dlp -U, pip install -U yt-dlp, or your package manager) and run again.\n"+
+			"Or uninstall it, and TrackOrganiser will download its own copy and keep that up to date.\n", ytdlpPath, version)
+	}
+
+	return false
 }
 
 // reportYtdlpExtras says what optional yt-dlp support was found, so a run that

@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
 )
 
 var ErrYtDlpMissing = errors.New("yt-dlp not found")
@@ -101,6 +103,72 @@ func ytdlpCachePath() (string, error) {
 	}
 
 	return filepath.Join(cacheDir, "trackorganiser", assetName), nil
+}
+
+// IsCachedYtDlp reports whether path is the copy this program downloaded into
+// its cache, as opposed to one the user installed. Only ours is ever updated.
+func IsCachedYtDlp(path string) bool {
+	cachePath, err := ytdlpCachePath()
+	if err != nil {
+		return false
+	}
+
+	return filepath.Clean(path) == cachePath
+}
+
+// UpdateYtDlp runs yt-dlp's own updater, which fetches the latest release and
+// verifies it before swapping itself in. updated is false when it was already
+// current. Exits 0 either way, and non-zero when it couldn't update.
+func UpdateYtDlp(path string) (updated bool, err error) {
+	output, err := exec.Command(path, "-U").CombinedOutput()
+	if err != nil {
+		return false, fmt.Errorf("%w: %s", err, lastLine(output))
+	}
+
+	return strings.Contains(string(output), "Updated yt-dlp to"), nil
+}
+
+// lastLine returns the final non-empty line of command output, which is where
+// yt-dlp puts its ERROR.
+func lastLine(output []byte) string {
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
+}
+
+// YtdlpVersion returns what `yt-dlp --version` prints, such as "2026.12.06".
+func YtdlpVersion(path string) (string, error) {
+	output, err := exec.Command(path, "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("yt-dlp --version: %w", err)
+	}
+
+	return strings.TrimSpace(string(output)), nil
+}
+
+// ytdlpMaxAgeDays mirrors yt-dlp's own "older than 90 days" warning
+// (_get_outdated_warning in its update.py). yt-dlp guarantees a stable release
+// at least that often, and YouTube changes break older copies well within it.
+const ytdlpMaxAgeDays = 90
+
+// YtdlpTooOld reports whether version - which starts with its release date,
+// "2026.12.06" or a nightly's "2026.12.06.232515" - is more than
+// ytdlpMaxAgeDays before today. A version that can't be read is not too old: a
+// check we can't make never blocks a run.
+func YtdlpTooOld(version string, today time.Time) bool {
+	version = strings.TrimSpace(version)
+	if len(version) < len("2006.01.02") {
+		return false
+	}
+
+	released, err := time.Parse("2006.01.02", version[:len("2006.01.02")])
+	if err != nil {
+		return false
+	}
+
+	year, month, day := today.UTC().Date()
+	cutoff := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -ytdlpMaxAgeDays)
+
+	return released.Before(cutoff)
 }
 
 func ytdlpAssetName(goos, arch string) (string, error) {

@@ -155,6 +155,12 @@ Download the latest version from the [releases page](../../releases) once by
 hand, and it takes care of itself from then on. `-version` tells you which you
 have.
 
+**yt-dlp is kept up to date too.** YouTube changes often enough to break a copy
+a few months old, so the yt-dlp this program downloaded for you is updated at
+the start of every run. If you installed yt-dlp yourself, it's left alone - but
+if it's more than 90 days old the run stops and tells you to update it, rather
+than failing every download.
+
 ## Options
 
 ```

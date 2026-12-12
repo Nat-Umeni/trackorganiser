@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Nat-Umeni/trackorganiser/config"
 	"github.com/Nat-Umeni/trackorganiser/downloader"
@@ -860,5 +861,147 @@ func TestClientIDHelpIsCopyPasteable(t *testing.T) {
 	// the README tells people to rename it.
 	if !strings.Contains(help, filepath.Base(os.Args[0])) {
 		t.Errorf("the command does not name this binary:\n%s", help)
+	}
+}
+
+// fakeVersionedYtdlp writes a yt-dlp stand-in that answers --version from a
+// file beside it and logs every -U. With latest set, -U "updates" by copying
+// that version into place; with offline set, -U fails the way yt-dlp does with
+// no connection. An empty version leaves the file out, so --version fails.
+func fakeVersionedYtdlp(t *testing.T, version, latest string, offline bool) (path, dir string) {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("relies on a shell script standing in for yt-dlp")
+	}
+
+	dir = t.TempDir()
+	write := func(name, contents string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0644); err != nil {
+			t.Fatalf("setting up: %v", err)
+		}
+	}
+
+	if version != "" {
+		write("version", version+"\n")
+	}
+	if latest != "" {
+		write("latest", latest+"\n")
+	}
+	if offline {
+		write("offline", "")
+	}
+
+	path = filepath.Join(dir, "yt-dlp")
+	script := `#!/bin/sh
+dir=$(dirname "$0")
+case "$1" in
+  --version) cat "$dir/version" ;;
+  -U)
+    echo -U >> "$dir/calls"
+    if [ -f "$dir/offline" ]; then echo "ERROR: Unable to obtain version info"; exit 1; fi
+    if [ -f "$dir/latest" ]; then
+      cp "$dir/latest" "$dir/version"
+      echo "Updated yt-dlp to stable@$(cat "$dir/latest") from yt-dlp/yt-dlp"
+      exit 0
+    fi
+    echo "yt-dlp is up to date (stable@$(cat "$dir/version") from yt-dlp/yt-dlp)"
+    ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+		t.Fatalf("setting up: %v", err)
+	}
+
+	return path, dir
+}
+
+func TestEnsureYtdlpCurrent(t *testing.T) {
+	today := time.Date(2026, 12, 12, 17, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		cached  bool
+		version string
+		latest  string
+		offline bool
+
+		wantContinue bool
+		wantUpdate   bool
+		wantOutput   []string
+	}{
+		{
+			name: "cached, old, updates", cached: true,
+			version: "2026.08.19", latest: "2026.12.06",
+			wantContinue: true, wantUpdate: true,
+			wantOutput: []string{"Updated yt-dlp", "Using yt-dlp 2026.12.06"},
+		},
+		{
+			// Ours is updated every run, however recent it is.
+			name: "cached, already current", cached: true,
+			version:      "2026.12.06",
+			wantContinue: true, wantUpdate: true,
+			wantOutput: []string{"Using yt-dlp 2026.12.06"},
+		},
+		{
+			name: "cached, old, update fails", cached: true,
+			version: "2026.08.19", offline: true,
+			wantContinue: false, wantUpdate: true,
+			wantOutput: []string{"Couldn't update yt-dlp", "Unable to obtain version info", "couldn't be updated", "older than 90 days"},
+		},
+		{
+			// A recent copy still runs when the update fails - offline is no
+			// reason to stop when nothing is stale.
+			name: "cached, current, update fails", cached: true,
+			version: "2026.12.06", offline: true,
+			wantContinue: true, wantUpdate: true,
+			wantOutput: []string{"Couldn't update yt-dlp", "Using yt-dlp 2026.12.06"},
+		},
+		{
+			// Never touch a yt-dlp the user installed - tell them instead.
+			name: "installed, old", cached: false,
+			version: "2026.08.19", latest: "2026.12.06",
+			wantContinue: false, wantUpdate: false,
+			wantOutput: []string{"2026.08.19", "older than 90 days", "yt-dlp -U", "uninstall it"},
+		},
+		{
+			name: "installed, current", cached: false,
+			version:      "2026.12.06",
+			wantContinue: true, wantUpdate: false,
+			wantOutput: []string{"Using yt-dlp 2026.12.06"},
+		},
+		{
+			// A check we can't make doesn't block the run; the downloads will
+			// show whatever is actually wrong.
+			name: "version unreadable", cached: false,
+			wantContinue: true, wantUpdate: false,
+			wantOutput: []string{"Couldn't read yt-dlp's version"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path, dir := fakeVersionedYtdlp(t, test.version, test.latest, test.offline)
+
+			var got bool
+			output := captureStdout(t, func() {
+				got = ensureYtdlpCurrent(path, test.cached, today)
+			})
+
+			if got != test.wantContinue {
+				t.Errorf("ensureYtdlpCurrent() = %v, want %v\noutput:\n%s", got, test.wantContinue, output)
+			}
+
+			_, statErr := os.Stat(filepath.Join(dir, "calls"))
+			if updated := statErr == nil; updated != test.wantUpdate {
+				t.Errorf("yt-dlp -U called = %v, want %v", updated, test.wantUpdate)
+			}
+
+			for _, want := range test.wantOutput {
+				if !strings.Contains(output, want) {
+					t.Errorf("output missing %q:\n%s", want, output)
+				}
+			}
+		})
 	}
 }
